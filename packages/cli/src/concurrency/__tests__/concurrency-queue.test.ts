@@ -49,16 +49,58 @@ describe('ConcurrencyQueue', () => {
 		expect(sleepSpy).toHaveBeenCalledTimes(3);
 		expect(state).toEqual({ 1: 'finished', 2: 'finished', 3: 'started' });
 
-		// If the fourth promise is removed, the fifth one is started in the next tick
+		// If the fourth promise is removed, the fifth one still waits for the third one
 		queue.remove('4');
 		await vi.advanceTimersByTimeAsync(1);
+		expect(sleepSpy).toHaveBeenCalledTimes(3);
+		expect(state).toEqual({ 1: 'finished', 2: 'finished', 3: 'started' });
+
+		// At T+1.5 seconds the third promise has resolved, and the fifth one has started
+		await vi.advanceTimersByTimeAsync(499);
 		expect(sleepSpy).toHaveBeenCalledTimes(4);
-		expect(state).toEqual({ 1: 'finished', 2: 'finished', 3: 'started', 5: 'started' });
+		expect(state).toEqual({ 1: 'finished', 2: 'finished', 3: 'finished', 5: 'started' });
 
 		// at T+5 seconds, all but the fourth promise should be resolved
-		await vi.advanceTimersByTimeAsync(4000);
+		await vi.advanceTimersByTimeAsync(3500);
 		expect(sleepSpy).toHaveBeenCalledTimes(4);
 		expect(state).toEqual({ 1: 'finished', 2: 'finished', 3: 'finished', 5: 'finished' });
+	});
+
+	it('should not release a waiting execution when another waiting execution is removed', async () => {
+		const queue = new ConcurrencyQueue(1);
+		const released = vi.fn();
+		queue.on('execution-released', released);
+
+		await queue.enqueue('1');
+		void queue.enqueue('2');
+		void queue.enqueue('3');
+		expect(queue.currentCapacity).toBe(-2);
+
+		queue.remove('2');
+
+		expect(released).not.toHaveBeenCalled();
+		expect(queue.getAll()).toEqual(new Set(['3']));
+		expect(queue.currentCapacity).toBe(-1);
+
+		queue.dequeue();
+
+		expect(released).toHaveBeenCalledWith('3');
+		expect(queue.currentCapacity).toBe(0);
+	});
+
+	it('should release no execution when all waiting executions are removed', () => {
+		const queue = new ConcurrencyQueue(1);
+		const released = vi.fn();
+		queue.on('execution-released', released);
+
+		void queue.enqueue('1');
+		for (const id of ['2', '3', '4', '5']) void queue.enqueue(id);
+
+		for (const id of queue.getAll()) queue.remove(id);
+
+		expect(released).not.toHaveBeenCalled();
+		expect(queue.getAll().size).toBe(0);
+		expect(queue.currentCapacity).toBe(0);
 	});
 
 	it('should debounce emitting of the `concurrency-check` event', async () => {

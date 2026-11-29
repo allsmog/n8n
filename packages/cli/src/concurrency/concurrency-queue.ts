@@ -47,9 +47,8 @@ export class ConcurrencyQueue extends TypedEmitter<ConcurrencyEvents> {
 		if (index > -1) {
 			this.queue.splice(index, 1);
 
+			// A waiting execution holds no running slot, so removing it frees no slot to hand on.
 			this.capacity++;
-
-			this.resolveNext();
 		}
 	}
 
