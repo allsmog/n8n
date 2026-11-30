@@ -1,4 +1,5 @@
 import {
+	isValidFixedInputValue,
 	MCP_SERVER_TOOL_DESCRIPTION_MAX_LENGTH,
 	mcpServerSchema,
 	type McpServerToolBrokenReason,
@@ -8,6 +9,7 @@ import {
 	type McpServerToolDraftField,
 	type McpServerToolDraftResponse,
 	type McpServerToolResponse,
+	type McpServerWorkflowToolDraftResponse,
 	type McpServerWorkflowUnavailableReason,
 	type UpdateMcpServerToolDto,
 } from '@n8n/api-types';
@@ -38,6 +40,8 @@ import {
 } from '../ports/workflow-tool.port';
 import type { McpServerActor, McpServerToolDraftStatus } from '../utils/mcp-server-events';
 import {
+	applyInputSettings,
+	invalidFixedInputs,
 	readInputSettings,
 	withInputSettings,
 	writeInputSettings,
@@ -125,7 +129,7 @@ function toToolResponse(
 
 /**
  * The new `toolData` with the drafted input descriptions, or `undefined` when nothing changes.
- * Without `overwrite`, an input that has a description keeps it.
+ * Fixed inputs stay fixed. Without `overwrite`, an AI input that has a description keeps it.
  */
 function draftedInputSettings(
 	toolData: unknown,
@@ -136,11 +140,28 @@ function draftedInputSettings(
 	let changed = false;
 	for (const [name, description] of Object.entries(inputDescriptions)) {
 		const setting = settings.get(name);
+		if (setting?.mode === 'fixed') continue;
 		if (setting?.description && !overwrite) continue;
-		settings.set(name, { description, required: setting?.required ?? false });
+		settings.set(name, { mode: 'ai', description, required: setting?.required ?? false });
 		changed = true;
 	}
 	return changed ? writeInputSettings(settings) : undefined;
+}
+
+/**
+ * The `toolData` of a new tool with the input descriptions of the add step. Inputs that the
+ * trigger does not declare, and empty descriptions, are left out.
+ */
+function addedInputSettings(
+	inputDescriptions: Record<string, string>,
+	declaredInputs: string[],
+): WorkflowToolData | undefined {
+	const settings: InputSettings = new Map();
+	for (const name of declaredInputs) {
+		const description = inputDescriptions[name]?.trim();
+		if (description) settings.set(name, { mode: 'ai', description, required: false });
+	}
+	return settings.size > 0 ? writeInputSettings(settings) : undefined;
 }
 
 /** The tools of a server: the workflow picker, add, edit, and remove. */
@@ -317,25 +338,48 @@ export class McpServerToolsService {
 
 	/**
 	 * Saves one tool for each workflow, with the workflow name and description as the default
-	 * text. If one workflow cannot be a tool, nothing is saved.
+	 * text (or with the text that the builder set in the add step for one workflow). With
+	 * `allowDraft`, unpublished workflows are accepted so the builder can add a new workflow
+	 * before publishing it. If one workflow cannot be a tool, nothing is saved.
 	 */
 	async addWorkflowTools(
 		projectId: string,
 		serverId: string,
 		workflowIds: string[],
 		actor: McpServerActor,
+		options?: {
+			toolName?: string;
+			description?: string;
+			draftSource?: McpServerToolDraftSource;
+			inputDescriptions?: Record<string, string>;
+			allowDraft?: boolean;
+		},
 	): Promise<McpServerToolResponse[]> {
 		const server = await this.findServer(projectId, serverId);
 		const existing = await this.tools.listByServer(server.id);
 		const added = new Set(existing.map((tool) => tool.targetId));
 		const taken = new Set(existing.map((tool) => tool.toolName));
+		const uniqueWorkflowIds = [...new Set(workflowIds)];
+		const hasCustomFields =
+			options?.toolName !== undefined ||
+			options?.description !== undefined ||
+			options?.draftSource !== undefined ||
+			options?.inputDescriptions !== undefined;
+		if (hasCustomFields && uniqueWorkflowIds.length > 1) {
+			throw new BadRequestError('Custom tool fields apply only when adding a single workflow.');
+		}
 
 		const newTools: NewWorkflowTool[] = [];
-		for (const workflowId of new Set(workflowIds)) {
+		const brokenByWorkflowId = new Map<string, McpServerToolBrokenReason | null>();
+		for (const workflowId of uniqueWorkflowIds) {
 			if (added.has(workflowId)) {
 				throw new McpServerWorkflowToolTakenError(workflowId);
 			}
-			const described = await this.workflows.describe(projectId, workflowId);
+			const described = await this.workflows.describe(
+				projectId,
+				workflowId,
+				options?.allowDraft ? { allowDraft: true } : undefined,
+			);
 			if (!described.callable) {
 				const reason = UNAVAILABLE_REASONS[described.reason];
 				throw new BadRequestError(
@@ -344,14 +388,25 @@ export class McpServerToolsService {
 						: `The project has no workflow "${workflowId}".`,
 				);
 			}
-			const toolName = uniqueToolName(toToolName(described.name), taken);
+			let toolName: string;
+			if (options?.toolName !== undefined) {
+				if (taken.has(options.toolName)) throw new McpServerToolNameTakenError();
+				toolName = options.toolName;
+			} else {
+				toolName = uniqueToolName(toToolName(described.name), taken);
+			}
 			taken.add(toolName);
+			brokenByWorkflowId.set(workflowId, described.published === false ? 'not_published' : null);
+			const rawDescription = options?.description ?? described.description ?? '';
+			const toolData = options?.inputDescriptions
+				? addedInputSettings(options.inputDescriptions, inputNamesOf(described.inputSchema))
+				: undefined;
 			newTools.push({
 				workflowId,
 				toolName,
-				description: (described.description ?? '')
-					.trim()
-					.slice(0, MCP_SERVER_TOOL_DESCRIPTION_MAX_LENGTH),
+				description: rawDescription.trim().slice(0, MCP_SERVER_TOOL_DESCRIPTION_MAX_LENGTH),
+				...(options?.draftSource ? { draftSource: options.draftSource } : {}),
+				...(toolData ? { toolData } : {}),
 			});
 		}
 
@@ -363,7 +418,9 @@ export class McpServerToolsService {
 				toolKind: tool.kind,
 			});
 		}
-		return saved.map((tool) => toToolResponse(tool, null));
+		return saved.map((tool) =>
+			toToolResponse(tool, brokenByWorkflowId.get(tool.targetId ?? '') ?? null),
+		);
 	}
 
 	/**
@@ -400,8 +457,8 @@ export class McpServerToolsService {
 
 	/**
 	 * The new `toolData` with the given input settings, or `undefined` when no given input is in
-	 * the trigger. Names that the trigger does not declare are ignored. Other inputs keep their
-	 * settings.
+	 * the trigger. Names that the trigger does not declare are ignored. Fixed values must match the
+	 * declared trigger input type. Other inputs keep their settings.
 	 */
 	private async inputSettingsChange(
 		projectId: string,
@@ -411,13 +468,22 @@ export class McpServerToolsService {
 		if (tool.kind !== 'workflow' || !tool.targetId) {
 			throw new BadRequestError('Only a workflow tool has input settings.');
 		}
-		const declared = new Set(
-			(await this.workflows.listInputs(projectId, tool.targetId)).map(({ name }) => name),
+		const declared = new Map(
+			(await this.workflows.listInputs(projectId, tool.targetId)).map((field) => [
+				field.name,
+				field.type,
+			]),
 		);
 		const settings = readInputSettings(tool.toolData);
 		let changed = false;
 		for (const [name, setting] of Object.entries(inputs)) {
-			if (!declared.has(name)) continue;
+			const type = declared.get(name);
+			if (!type) continue;
+			if (setting.mode === 'fixed' && !isValidFixedInputValue(setting.value, type)) {
+				throw new BadRequestError(
+					`The fixed value for input "${name}" does not match its type "${type}".`,
+				);
+			}
 			settings.set(name, setting);
 			changed = true;
 		}
@@ -447,6 +513,7 @@ export class McpServerToolsService {
 				...actor,
 				serverId: tool.serverId,
 				field: field ?? 'both',
+				stage: 'tool',
 				status,
 			});
 		if (!(await this.textDrafts.isAvailable(user))) {
@@ -468,9 +535,11 @@ export class McpServerToolsService {
 
 		const declaredInputs = inputNamesOf(described.inputSchema);
 		const settings = readInputSettings(tool.toolData);
+		// The model sees the inputs that AI clients see, so it does not describe a fixed input.
+		const clientInputSchema = applyInputSettings(described.inputSchema, settings);
 		const current = { toolName: tool.toolName, description: tool.description };
 		let request: ToolDraftRequest | undefined;
-		let inputNames = declaredInputs;
+		let inputNames = inputNamesOf(clientInputSchema);
 		if (field === 'inputDescription') {
 			const inputName = options?.inputName;
 			if (inputName === undefined || !declaredInputs.includes(inputName)) {
@@ -478,65 +547,172 @@ export class McpServerToolsService {
 					`The trigger of the workflow has no input "${inputName ?? ''}", so n8n cannot write a draft.`,
 				);
 			}
+			const existing = settings.get(inputName);
 			inputNames = [inputName];
 			request = {
 				field,
 				current,
-				input: { name: inputName, description: settings.get(inputName)?.description ?? '' },
+				input: {
+					name: inputName,
+					description: existing?.mode === 'ai' ? existing.description : '',
+				},
 			};
 		} else if (field) {
 			request = { field, current };
 		}
 
-		const prompt = buildToolDraftPrompt(
+		const drafted = await this.runDraftModelCall(
+			user,
+			{
+				workflowName: described.name,
+				workflowDescription: described.description,
+				inputSchema: clientInputSchema,
+				nodeNames: described.nodeNames,
+			},
+			request,
+			inputNames,
+			{ serverId: tool.serverId, toolId: tool.id, track },
+		);
+		if (drafted.status === 'not_available') {
+			return { status: 'not_available', tool: toToolResponse(tool, null) };
+		}
+		const updated =
+			options?.persist === false
+				? await this.previewDraft(tool, drafted.draft)
+				: await this.saveDraft(tool, drafted.draft, field);
+		track('drafted');
+		return {
+			status: 'drafted',
+			tool: toToolResponse(updated, null),
+			...(drafted.draft.inputDescriptions && {
+				inputDescriptions: drafted.draft.inputDescriptions,
+			}),
+		};
+	}
+
+	/**
+	 * Drafts the name, the description, and the input descriptions for a workflow in the add
+	 * step, before saving the tool. With `field`, only that field. Accepts unpublished workflows
+	 * that have a valid draft version.
+	 */
+	async draftWorkflowTool(
+		user: User,
+		projectId: string,
+		serverId: string,
+		input: {
+			workflowId: string;
+			field?: Exclude<McpServerToolDraftField, 'inputDescription'>;
+			current?: { toolName: string; description: string };
+		},
+		actor: McpServerActor,
+	): Promise<McpServerWorkflowToolDraftResponse> {
+		const server = await this.findServer(projectId, serverId);
+		const track = (status: McpServerToolDraftStatus) =>
+			this.events.emit('mcp-server-tool-drafted', {
+				...actor,
+				serverId: server.id,
+				field: input.field ?? 'both',
+				stage: 'add_step',
+				status,
+			});
+		if (!(await this.textDrafts.isAvailable(user))) {
+			track('not_available');
+			return { status: 'not_available' };
+		}
+		const described = await this.workflows.describe(projectId, input.workflowId, {
+			allowDraft: true,
+		});
+		if (!described.callable) {
+			const reason = UNAVAILABLE_REASONS[described.reason];
+			throw new BadRequestError(
+				reason
+					? `The workflow "${input.workflowId}" cannot be a tool: ${reason}.`
+					: `The project has no workflow "${input.workflowId}".`,
+			);
+		}
+
+		const drafted = await this.runDraftModelCall(
+			user,
 			{
 				workflowName: described.name,
 				workflowDescription: described.description,
 				inputSchema: described.inputSchema,
 				nodeNames: described.nodeNames,
 			},
-			request,
+			input.field
+				? {
+						field: input.field,
+						current: input.current ?? {
+							toolName: toToolName(described.name),
+							description: described.description ?? '',
+						},
+					}
+				: undefined,
+			input.field ? [] : inputNamesOf(described.inputSchema),
+			{ serverId: server.id, workflowId: input.workflowId, track },
 		);
+		if (drafted.status === 'not_available') {
+			return { status: 'not_available' };
+		}
+		const response: McpServerWorkflowToolDraftResponse = { status: 'drafted' };
+		if (drafted.draft.toolName !== undefined) {
+			const existing = await this.tools.listByServer(server.id);
+			const taken = new Set(existing.map((tool) => tool.toolName));
+			response.toolName = uniqueToolName(drafted.draft.toolName, taken);
+		}
+		if (drafted.draft.description !== undefined) {
+			response.description = drafted.draft.description;
+		}
+		if (drafted.draft.inputDescriptions) {
+			response.inputDescriptions = drafted.draft.inputDescriptions;
+		}
+		track('drafted');
+		return response;
+	}
+
+	private async runDraftModelCall(
+		user: User,
+		context: Parameters<typeof buildToolDraftPrompt>[0],
+		request: ToolDraftRequest | undefined,
+		inputNames: string[],
+		meta: {
+			serverId: string;
+			toolId?: string;
+			workflowId?: string;
+			track: (status: McpServerToolDraftStatus) => void;
+		},
+	): Promise<{ status: 'not_available' } | { status: 'drafted'; draft: ToolDraft }> {
+		const prompt = buildToolDraftPrompt(context, request);
 		let result: TextDraftResult;
 		try {
 			result = await this.textDrafts.draft(user, prompt);
 		} catch {
-			track('model_failed');
+			meta.track('model_failed');
 			throw new McpServerToolDraftUnavailableError();
 		}
 		if (result.status === 'not_available') {
-			track('not_available');
-			return { status: 'not_available', tool: toToolResponse(tool, null) };
+			meta.track('not_available');
+			return { status: 'not_available' };
 		}
 		if (result.status === 'no_credits') {
-			track('no_credits');
+			meta.track('no_credits');
 			throw new PaymentRequiredError(
 				'You have no n8n Assistant credits left, so n8n cannot write a draft.',
 			);
 		}
 
-		const answer = parseToolDraftAnswer(result.text, field, inputNames);
+		const answer = parseToolDraftAnswer(result.text, request?.field, inputNames);
 		if (!answer.ok) {
 			this.logger.warn('The draft of a custom MCP server tool broke the rules', {
-				serverId: tool.serverId,
-				toolId: tool.id,
+				serverId: meta.serverId,
+				...(meta.toolId ? { toolId: meta.toolId } : {}),
+				...(meta.workflowId ? { workflowId: meta.workflowId } : {}),
 				error: answer.error,
 			});
-			track('invalid_answer');
+			meta.track('invalid_answer');
 			throw new McpServerToolDraftUnavailableError(answer.error);
 		}
-		const updated =
-			options?.persist === false
-				? await this.previewDraft(tool, answer.draft)
-				: await this.saveDraft(tool, answer.draft, field);
-		track('drafted');
-		return {
-			status: 'drafted',
-			tool: toToolResponse(updated, null),
-			...(answer.draft.inputDescriptions && {
-				inputDescriptions: answer.draft.inputDescriptions,
-			}),
-		};
+		return { status: 'drafted', draft: answer.draft };
 	}
 
 	/** Builds the drafted tool response without persisting it, still avoiding sibling name collisions. */
@@ -567,15 +743,11 @@ export class McpServerToolsService {
 		field?: McpServerToolDraftField,
 	): Promise<McpServerTool> {
 		const { inputDescriptions, ...text } = draft;
-		const toolData = inputDescriptions
-			? draftedInputSettings(tool.toolData, inputDescriptions, field === 'inputDescription')
-			: undefined;
 		for (let attempt = 1; ; attempt++) {
 			const changes: McpServerToolChanges = {
 				...text,
 				// The description of one input is not the tool text.
 				...(field !== 'inputDescription' && { draftSource: 'ai' }),
-				...(toolData && { toolData }),
 			};
 			if (draft.toolName !== undefined) {
 				const others = await this.tools.listByServer(tool.serverId);
@@ -585,7 +757,22 @@ export class McpServerToolsService {
 				changes.toolName = uniqueToolName(draft.toolName, taken);
 			}
 			try {
-				const updated = await this.tools.updateInServer(tool.serverId, tool.id, changes);
+				// The model call takes seconds. Input settings come from the row at write time, so
+				// a fixed value that the builder saved meanwhile stays fixed.
+				const updated = await this.tools.updateInServerFromCurrent(
+					tool.serverId,
+					tool.id,
+					(current) => {
+						const toolData = inputDescriptions
+							? draftedInputSettings(
+									current.toolData,
+									inputDescriptions,
+									field === 'inputDescription',
+								)
+							: undefined;
+						return { ...changes, ...(toolData && { toolData }) };
+					},
+				);
 				if (!updated) throw new McpServerToolNotFoundError();
 				return updated;
 			} catch (error) {
@@ -617,13 +804,26 @@ export class McpServerToolsService {
 		return tool;
 	}
 
-	/** `targetId` has no foreign key, so n8n finds out at read time if the workflow still fits. */
+	/**
+	 * `targetId` has no foreign key, so n8n finds out at read time if the workflow still fits.
+	 * A tool with fixed inputs also loads the trigger inputs, because a fixed value can stop
+	 * matching the type of its input after the workflow changes.
+	 */
 	private async brokenReason(
 		projectId: string,
 		tool: McpServerTool,
 	): Promise<McpServerToolBrokenReason | null> {
 		if (tool.kind !== 'workflow' || !tool.targetId) return null;
-		const check = await this.workflows.check(projectId, tool.targetId);
-		return check.callable ? null : toBrokenReason(check.reason);
+		const settings = readInputSettings(tool.toolData);
+		const hasFixedInput = [...settings.values()].some((setting) => setting.mode === 'fixed');
+		if (!hasFixedInput) {
+			const check = await this.workflows.check(projectId, tool.targetId);
+			return check.callable ? null : toBrokenReason(check.reason);
+		}
+		const described = await this.workflows.describe(projectId, tool.targetId);
+		if (!described.callable) return toBrokenReason(described.reason);
+		return invalidFixedInputs(described.inputSchema, settings).length > 0
+			? 'invalid_fixed_value'
+			: null;
 	}
 }

@@ -23,6 +23,8 @@ export type NewWorkflowTool = {
 	workflowId: string;
 	toolName: string;
 	description: string;
+	draftSource?: McpServerToolDraftSource;
+	toolData?: Record<string, unknown>;
 };
 
 export type McpServerToolFixtureRow = Partial<
@@ -115,8 +117,8 @@ export class McpServerToolRepository {
 					targetId: tool.workflowId,
 					toolName: tool.toolName,
 					description: tool.description,
-					draftSource: 'defaults',
-					toolData: null,
+					draftSource: tool.draftSource ?? 'defaults',
+					toolData: tool.toolData ?? null,
 					position: start + index,
 				}),
 			);
@@ -138,6 +140,34 @@ export class McpServerToolRepository {
 		return await this.table.runInTransaction(ctx, async (manager) => {
 			try {
 				await manager.update(McpServerTool, { id: toolId, serverId }, changes);
+			} catch (error) {
+				throw toNameConflict(error);
+			}
+			return await manager.findOneBy(McpServerTool, { id: toolId, serverId });
+		});
+	}
+
+	/**
+	 * Reads the tool again in the transaction of the write and writes the changes that `build`
+	 * returns for that row. Postgres locks the row, so a parallel edit cannot get lost.
+	 */
+	async updateInServerFromCurrent(
+		serverId: string,
+		toolId: string,
+		build: (current: McpServerTool) => McpServerToolChanges,
+		ctx: OperationContext = {},
+	): Promise<McpServerTool | null> {
+		return await this.table.runInTransaction(ctx, async (manager) => {
+			const current = await manager.findOne(McpServerTool, {
+				where: { id: toolId, serverId },
+				lock:
+					manager.connection.options.type === 'postgres'
+						? { mode: 'pessimistic_write' }
+						: undefined,
+			});
+			if (!current) return null;
+			try {
+				await manager.update(McpServerTool, { id: toolId, serverId }, build(current));
 			} catch (error) {
 				throw toNameConflict(error);
 			}

@@ -1,7 +1,12 @@
+import {
+	MCP_SERVER_TOOL_FIXED_VALUE_MAX_BYTES,
+	MCP_SERVER_TOOL_FIXED_VALUE_MAX_DEPTH,
+} from '../../../schemas/mcp-server.schema';
 import { AddMcpServerToolsDto } from '../add-mcp-server-tools.dto';
 import { BlockMcpServerUserDto } from '../block-mcp-server-user.dto';
 import { CreateMcpServerDto } from '../create-mcp-server.dto';
 import { DraftMcpServerToolDto } from '../draft-mcp-server-tool.dto';
+import { DraftMcpServerWorkflowToolDto } from '../draft-mcp-server-workflow-tool.dto';
 import { UpdateMcpServerToolDto } from '../update-mcp-server-tool.dto';
 import { UpdateMcpServerDto } from '../update-mcp-server.dto';
 
@@ -60,6 +65,18 @@ describe('MCP server DTOs', () => {
 		expect(AddMcpServerToolsDto.safeParse({ workflowIds: [''] }).success).toBe(false);
 	});
 
+	it('accepts input descriptions of at most 1000 characters when adding a tool', () => {
+		const add = (description: string) =>
+			AddMcpServerToolsDto.safeParse({
+				workflowIds: ['wf-1'],
+				inputDescriptions: { campaignId: description },
+			});
+
+		expect(add('The ID of the campaign.').success).toBe(true);
+		expect(add('a'.repeat(1000)).success).toBe(true);
+		expect(add('a'.repeat(1001)).success).toBe(false);
+	});
+
 	it('accepts a server description of at most 2000 characters', () => {
 		expect(
 			CreateMcpServerDto.safeParse({
@@ -114,16 +131,80 @@ describe('MCP server DTOs', () => {
 		expect(DraftMcpServerToolDto.safeParse({ extra: true }).success).toBe(false);
 	});
 
-	it('sets the description and the "Required" setting of trigger inputs', () => {
+	describe('fixed value limits', () => {
+		const fixed = (value: unknown) =>
+			UpdateMcpServerToolDto.safeParse({ inputs: { filters: { mode: 'fixed', value } } });
+		const nested = (depth: number) => {
+			let value: unknown = 1;
+			for (let i = 0; i < depth; i++) value = [value];
+			return value;
+		};
+
+		it('rejects a value that nests 2000 levels deep, without a stack overflow', () => {
+			expect(fixed(JSON.parse(`${'['.repeat(2000)}${']'.repeat(2000)}`)).success).toBe(false);
+		});
+
+		it(`accepts ${MCP_SERVER_TOOL_FIXED_VALUE_MAX_DEPTH} levels and rejects one more`, () => {
+			expect(fixed(nested(MCP_SERVER_TOOL_FIXED_VALUE_MAX_DEPTH)).success).toBe(true);
+			expect(fixed(nested(MCP_SERVER_TOOL_FIXED_VALUE_MAX_DEPTH + 1)).success).toBe(false);
+		});
+
+		it(`accepts ${MCP_SERVER_TOOL_FIXED_VALUE_MAX_BYTES} bytes of JSON and rejects one more`, () => {
+			// Two bytes go to the quotes of the string.
+			const atLimit = 'a'.repeat(MCP_SERVER_TOOL_FIXED_VALUE_MAX_BYTES - 2);
+			expect(fixed(atLimit).success).toBe(true);
+			expect(fixed(`${atLimit}a`).success).toBe(false);
+		});
+	});
+
+	it('sets AI and fixed settings of trigger inputs', () => {
 		expect(
 			UpdateMcpServerToolDto.parse({
 				inputs: { campaign_id: { description: '  The ID of the campaign. ', required: true } },
 			}),
 		).toEqual({
-			inputs: { campaign_id: { description: 'The ID of the campaign.', required: true } },
+			inputs: {
+				campaign_id: { mode: 'ai', description: 'The ID of the campaign.', required: true },
+			},
+		});
+		expect(
+			UpdateMcpServerToolDto.parse({
+				inputs: {
+					campaign_id: { mode: 'ai', description: 'The ID.', required: false },
+					days: { mode: 'fixed', value: 30 },
+					active: { mode: 'fixed', value: true },
+					region: { mode: 'fixed', value: 'eu' },
+					tags: { mode: 'fixed', value: ['a', 'b'] },
+					filters: { mode: 'fixed', value: { tier: 1 } },
+					empty: { mode: 'fixed', value: null },
+				},
+			}),
+		).toEqual({
+			inputs: {
+				campaign_id: { mode: 'ai', description: 'The ID.', required: false },
+				days: { mode: 'fixed', value: 30 },
+				active: { mode: 'fixed', value: true },
+				region: { mode: 'fixed', value: 'eu' },
+				tags: { mode: 'fixed', value: ['a', 'b'] },
+				filters: { mode: 'fixed', value: { tier: 1 } },
+				empty: { mode: 'fixed', value: null },
+			},
 		});
 		expect(
 			UpdateMcpServerToolDto.safeParse({ inputs: { campaign_id: { description: 'x' } } }).success,
+		).toBe(false);
+		expect(
+			UpdateMcpServerToolDto.safeParse({ inputs: { campaign_id: { mode: 'fixed' } } }).success,
+		).toBe(false);
+		expect(
+			UpdateMcpServerToolDto.safeParse({
+				inputs: { campaign_id: { mode: 'fixed', value: 'c1', required: true } },
+			}).success,
+		).toBe(false);
+		expect(
+			UpdateMcpServerToolDto.safeParse({
+				inputs: { campaign_id: { mode: 'expression', value: '={{ $json.id }}' } },
+			}).success,
 		).toBe(false);
 		expect(
 			UpdateMcpServerToolDto.safeParse({
@@ -152,6 +233,50 @@ describe('MCP server DTOs', () => {
 
 		expect(UpdateMcpServerToolDto.safeParse({ inputs: inputs(200) }).success).toBe(true);
 		expect(UpdateMcpServerToolDto.safeParse({ inputs: inputs(201) }).success).toBe(false);
+	});
+
+	it('accepts optional tool text and draft source when adding a tool', () => {
+		expect(
+			AddMcpServerToolsDto.parse({
+				workflowIds: ['wf-1'],
+				toolName: 'get_numbers',
+				description: '  Returns campaign numbers.  ',
+				draftSource: 'ai',
+			}),
+		).toEqual({
+			workflowIds: ['wf-1'],
+			toolName: 'get_numbers',
+			description: 'Returns campaign numbers.',
+			draftSource: 'ai',
+		});
+		expect(
+			AddMcpServerToolsDto.safeParse({ workflowIds: ['wf-1'], toolName: 'Bad-Name' }).success,
+		).toBe(false);
+	});
+
+	it('drafts a workflow before add, with optional field and current text', () => {
+		expect(DraftMcpServerWorkflowToolDto.parse({ workflowId: 'wf-1' })).toEqual({
+			workflowId: 'wf-1',
+		});
+		expect(
+			DraftMcpServerWorkflowToolDto.parse({
+				workflowId: 'wf-1',
+				field: 'description',
+				current: { toolName: 'get_numbers', description: 'Old text' },
+			}),
+		).toEqual({
+			workflowId: 'wf-1',
+			field: 'description',
+			current: { toolName: 'get_numbers', description: 'Old text' },
+		});
+		expect(DraftMcpServerWorkflowToolDto.safeParse({ workflowId: '' }).success).toBe(false);
+		expect(
+			DraftMcpServerWorkflowToolDto.safeParse({ workflowId: 'wf-1', field: 'unknown' }).success,
+		).toBe(false);
+		expect(
+			DraftMcpServerWorkflowToolDto.safeParse({ workflowId: 'wf-1', field: 'inputDescription' })
+				.success,
+		).toBe(false);
 	});
 
 	it('blocks a person by user id', () => {

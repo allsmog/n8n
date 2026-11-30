@@ -277,16 +277,90 @@ describe('POST /projects/:projectId/mcp-servers/:serverId/tools', () => {
 	it('refuses a workflow that cannot be a tool, and saves nothing', async () => {
 		const serverId = await createServer();
 		const callable = await createToolWorkflow('Get campaign numbers');
-		const unpublished = await createWorkflow({ name: 'Draft only', nodes: [TRIGGER] }, project);
+		const noTrigger = await createWorkflow(
+			{ name: 'Manual draft', nodes: [MANUAL_TRIGGER] },
+			project,
+		);
 
 		await testServer
 			.authAgentFor(editor)
 			.post(`${base(serverId)}/tools`)
-			.send({ workflowIds: [callable.id, unpublished.id] })
+			.send({ workflowIds: [callable.id, noTrigger.id] })
 			.expect(400);
 
 		const detail = await testServer.authAgentFor(editor).get(base(serverId)).expect(200);
 		expect(detail.body.data.tools).toEqual([]);
+	});
+
+	it('allows adding an unpublished workflow with the trigger and returns brokenReason not_published', async () => {
+		const serverId = await createServer();
+		const unpublished = await createWorkflow({ name: 'Draft only', nodes: [TRIGGER] }, project);
+
+		const response = await testServer
+			.authAgentFor(editor)
+			.post(`${base(serverId)}/tools`)
+			.send({
+				workflowIds: [unpublished.id],
+				toolName: 'draft_tool',
+				description: 'Runs the draft workflow.',
+				draftSource: 'ai',
+			})
+			.expect(200);
+
+		expect(response.body.data).toEqual([
+			expect.objectContaining({
+				targetId: unpublished.id,
+				toolName: 'draft_tool',
+				description: 'Runs the draft workflow.',
+				draftSource: 'ai',
+				brokenReason: 'not_published',
+			}),
+		]);
+	});
+
+	it('reports an unpublished workflow without the trigger as missing_trigger', async () => {
+		const serverId = await createServer();
+		const manualDraft = await createWorkflow(
+			{ name: 'Manual draft', nodes: [MANUAL_TRIGGER] },
+			project,
+		);
+
+		const response = await testServer
+			.authAgentFor(editor)
+			.get(`${base(serverId)}/tool-candidates`)
+			.expect(200);
+
+		expect(response.body.data).toEqual([
+			expect.objectContaining({ workflowId: manualDraft.id, reason: 'missing_trigger' }),
+		]);
+	});
+
+	it('refuses custom tool text when adding multiple workflows', async () => {
+		const serverId = await createServer();
+		const first = await createToolWorkflow('First');
+		const second = await createToolWorkflow('Second');
+
+		await testServer
+			.authAgentFor(editor)
+			.post(`${base(serverId)}/tools`)
+			.send({ workflowIds: [first.id, second.id], toolName: 'one_name' })
+			.expect(400);
+	});
+
+	it('refuses a custom tool name that another tool of the server already has', async () => {
+		const serverId = await createServer();
+		const first = await createToolWorkflow('First');
+		const second = await createToolWorkflow('Second');
+		const agent = testServer.authAgentFor(editor);
+
+		await agent
+			.post(`${base(serverId)}/tools`)
+			.send({ workflowIds: [first.id] })
+			.expect(200);
+		await agent
+			.post(`${base(serverId)}/tools`)
+			.send({ workflowIds: [second.id], toolName: 'first' })
+			.expect(409);
 	});
 
 	it('refuses a workflow that the server already has', async () => {
@@ -317,6 +391,20 @@ describe('POST /projects/:projectId/mcp-servers/:serverId/tools', () => {
 			.post(`${base(serverId)}/tools`)
 			.send({ workflowIds: [workflow.id] })
 			.expect(400);
+	});
+
+	it('refuses an unpublished workflow of another project with custom tool text, and saves nothing', async () => {
+		const serverId = await createServer();
+		const other = await createTeamProject('Other');
+		const elsewhere = await createWorkflow({ name: 'Elsewhere', nodes: [TRIGGER] }, other);
+
+		await testServer
+			.authAgentFor(editor)
+			.post(`${base(serverId)}/tools`)
+			.send({ workflowIds: [elsewhere.id], toolName: 'elsewhere', draftSource: 'ai' })
+			.expect(400);
+
+		expect(await findMcpServerTools(serverId)).toEqual([]);
 	});
 
 	it('saves one tool when the same workflow comes twice', async () => {
@@ -465,8 +553,92 @@ describe('PATCH /projects/:projectId/mcp-servers/:serverId/tools/:toolId', () =>
 		expect(patched.body.data).toMatchObject({ draftSource: 'defaults' });
 		const detail = await agent.get(`${base(serverId)}/tools/${tool.id}`).expect(200);
 		expect(detail.body.data.inputs).toEqual([
-			{ name: 'email', type: 'string', description: 'The email of the contact.', required: true },
+			{
+				name: 'email',
+				type: 'string',
+				mode: 'ai',
+				description: 'The email of the contact.',
+				required: true,
+			},
 		]);
+	});
+
+	it('stores fixed input values and switches an input between AI and Fixed mode', async () => {
+		const serverId = await createServer();
+		const workflow = await createToolWorkflow('Get campaign numbers', {
+			nodes: [
+				{
+					...TRIGGER,
+					parameters: {
+						inputSource: 'workflowInputs',
+						workflowInputs: {
+							values: [
+								{ name: 'email', type: 'string' },
+								{ name: 'days', type: 'number' },
+								{ name: 'active', type: 'boolean' },
+							],
+						},
+					},
+				},
+			],
+		});
+		const agent = testServer.authAgentFor(editor);
+		const added = await agent
+			.post(`${base(serverId)}/tools`)
+			.send({ workflowIds: [workflow.id] })
+			.expect(200);
+		const toolId: string = added.body.data[0].id;
+
+		await agent
+			.patch(`${base(serverId)}/tools/${toolId}`)
+			.send({
+				inputs: {
+					email: { mode: 'ai', description: 'Contact email.', required: true },
+					days: { mode: 'fixed', value: 30 },
+					active: { mode: 'fixed', value: true },
+				},
+			})
+			.expect(200);
+
+		const fixedDetail = await agent.get(`${base(serverId)}/tools/${toolId}`).expect(200);
+		expect(fixedDetail.body.data.inputs).toEqual([
+			{ name: 'email', type: 'string', mode: 'ai', description: 'Contact email.', required: true },
+			{ name: 'days', type: 'number', mode: 'fixed', value: 30 },
+			{ name: 'active', type: 'boolean', mode: 'fixed', value: true },
+		]);
+
+		// Switch `days` back to AI mode.
+		await agent
+			.patch(`${base(serverId)}/tools/${toolId}`)
+			.send({
+				inputs: {
+					days: { mode: 'ai', description: 'Number of days.', required: false },
+				},
+			})
+			.expect(200);
+
+		const aiDetail = await agent.get(`${base(serverId)}/tools/${toolId}`).expect(200);
+		expect(aiDetail.body.data.inputs).toEqual([
+			{ name: 'email', type: 'string', mode: 'ai', description: 'Contact email.', required: true },
+			{ name: 'days', type: 'number', mode: 'ai', description: 'Number of days.', required: false },
+			{ name: 'active', type: 'boolean', mode: 'fixed', value: true },
+		]);
+	});
+
+	it('refuses a fixed value that does not match the trigger input type, or Expression mode', async () => {
+		const serverId = await createServer();
+		const tool = await addTool(serverId);
+		const agent = testServer.authAgentFor(editor);
+
+		await agent
+			.patch(`${base(serverId)}/tools/${tool.id}`)
+			.send({ inputs: { email: { mode: 'fixed', value: 123 } } })
+			.expect(400);
+
+		await agent
+			.patch(`${base(serverId)}/tools/${tool.id}`)
+			.send({ inputs: { email: { mode: 'expression', value: '={{ $json.email }}' } } })
+			.expect(400);
 	});
 
 	it('ignores the settings of inputs that the trigger does not declare', async () => {
@@ -483,7 +655,7 @@ describe('PATCH /projects/:projectId/mcp-servers/:serverId/tools/:toolId', () =>
 		expect(stored.toolData).toBeNull();
 		const detail = await agent.get(`${base(serverId)}/tools/${tool.id}`).expect(200);
 		expect(detail.body.data.inputs).toEqual([
-			{ name: 'email', type: 'string', description: '', required: false },
+			{ name: 'email', type: 'string', mode: 'ai', description: '', required: false },
 		]);
 	});
 
@@ -727,6 +899,7 @@ describe('access', () => {
 		['add', (s) => ['post', `${base(s)}/tools`, { workflowIds: ['x'] }]],
 		['edit', (s, t) => ['patch', `${base(s)}/tools/${t}`, { description: 'x' }]],
 		['draft', (s, t) => ['post', `${base(s)}/tools/${t}/draft`, {}]],
+		['tool-draft', (s) => ['post', `${base(s)}/tool-draft`, { workflowId: 'x' }]],
 		['remove', (s, t) => ['delete', `${base(s)}/tools/${t}`]],
 	];
 
